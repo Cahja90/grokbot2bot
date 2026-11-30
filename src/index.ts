@@ -576,7 +576,11 @@ async function webhook_post(
   herkunft: string,
 ): Promise<string | null> {
   const headers: Record<string, string> = { "content-type": "application/json" };
-  if (secret) headers["X-Signatur"] = await signatur_hex(secret, body);
+  if (secret) {
+    const sig = await signatur_hex(secret, body);
+    headers["X-Signatur"] = sig;
+    headers["X-Hub-Signature-256"] = `sha256=${sig}`;
+  }
   const init: RequestInit = {
     method: "POST",
     headers,
