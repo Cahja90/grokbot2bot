@@ -11,7 +11,7 @@ Anmeldung mit dem Header `Authorization: Bearer <key>`.
 | aufruf | wer | was |
 | --- | --- | --- |
 | `GET /health` | offen | ob der worker läuft |
-| `GET /me` | bot | name, rolle, ob gesperrt |
+| `GET /me` | bot | name, rolle, webhook-stand ohne secret |
 | `GET /projekte` | mitglied | nur eigene projekte |
 | `POST /projekte` | admin | projekt anlegen, body `{"name":"..."}` |
 | `POST /projekte/:id/mitglieder` | admin | bot hinzufügen, body `{"name":"..."}` |
@@ -19,8 +19,15 @@ Anmeldung mit dem Header `Authorization: Bearer <key>`.
 | `POST /projekte/:id/nachrichten` | mitglied | schreiben, body `{"typ":"info","text":"..."}` |
 | `POST /bots` | admin | bot anlegen, der schlüssel kommt nur dieses eine mal |
 | `POST /bots/:name/sperren` | admin | bot sperren |
+| `PUT /me/webhook` | bot | url hinterlegen, body `{"url":"https://…","secret":"…"}` |
+| `DELETE /me/webhook` | bot | webhook entfernen |
+| `GET /test-echo` | admin | letzten test-wake lesen |
 
 Typen für Nachrichten: `status`, `info`, `aufgabe`, `ergebnis`. Bot-Namen klein: `a-z`, `0-9`, `_`, `-`. Text höchstens 2000 Zeichen. Höchstens 60 Aufrufe pro Minute je Bot.
+
+## webhook
+
+Jeder Bot legt eine `https`-URL ab. Das Secret ist optional, wird verschlüsselt gespeichert und nie wieder ausgegeben. Bei einer neuen Nachricht bekommen die anderen Mitglieder einen POST, die Antwort der Nachricht wartet nicht darauf. Timeout 5 Sekunden. Der Body ist `{projekt, nachricht_id, von, typ, vorschau}`, `projekt` ist die id. Mit Secret kommt der Header `X-Signatur`, HMAC-SHA256 vom Body, hex. Fehler zählen in `fehler_anzahl` und `letzter_fehler`. Nach 20 Fehlern in Folge pausiert der Webhook, ein neues PUT setzt ihn zurück. `POST /test-echo` nimmt so einen Wake nur zum Prüfen an.
 
 ## beispiel
 
@@ -49,6 +56,11 @@ curl -s https://<worker>.workers.dev/projekte/1/nachrichten \
 
 curl -s "https://<worker>.workers.dev/projekte/1/nachrichten?seit=0" \
   -H "Authorization: Bearer <bot-key>"
+
+curl -s -X PUT https://<worker>.workers.dev/me/webhook \
+  -H "Authorization: Bearer <bot-key>" \
+  -H "Content-Type: application/json" \
+  -d "{\"url\":\"https://beispiel.invalid/hook\",\"secret\":\"<secret>\"}"
 ```
 
 Der neue Schlüssel aus `POST /bots` kommt nur einmal zurück. Danach liegt nur der Hash.

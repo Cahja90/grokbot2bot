@@ -7,6 +7,11 @@ const MAX_TOKEN = 128;
 const MAX_NACHRICHTEN = 50;
 const DROSSEL_MAX = 60;
 const DROSSEL_FENSTER_MS = 60_000;
+const WEBHOOK_TIMEOUT_MS = 5_000;
+const WEBHOOK_FEHLER_MAX = 20;
+const VORSCHAU_LAENGE = 140;
+const MAX_WEBHOOK_URL = 500;
+const MAX_WEBHOOK_SECRET = 256;
 const ADMIN_NAME = "admin";
 const NAME_MUSTER = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const NACHRICHTEN_TYPEN = ["status", "info", "aufgabe", "ergebnis"] as const;
@@ -23,6 +28,14 @@ type BotZeile = {
 type Spur = {
   bot: string | null;
   status: number;
+};
+
+type WebhookZeile = {
+  webhook_url: string | null;
+  webhook_geheim: string | null;
+  webhook_fehler: number;
+  webhook_letzter: string | null;
+  webhook_pausiert: number;
 };
 
 type JsonObjekt = Record<string, unknown>;
@@ -92,13 +105,32 @@ function id_aus_zeile(zeile: unknown): number | null {
   return id;
 }
 
+function bytes_hex(bytes: Uint8Array): string {
+  let hex = "";
+  for (const byte of bytes) hex += byte.toString(16).padStart(2, "0");
+  return hex;
+}
+
+function bytes_b64(bytes: Uint8Array): string {
+  let bin = "";
+  for (const byte of bytes) bin += String.fromCharCode(byte);
+  return btoa(bin);
+}
+
+function b64_bytes(wert: string): Uint8Array | null {
+  try {
+    const bin = atob(wert);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
 async function sha256_hex(wert: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(wert));
-  let hex = "";
-  for (const byte of new Uint8Array(digest)) {
-    hex += byte.toString(16).padStart(2, "0");
-  }
-  return hex;
+  return bytes_hex(new Uint8Array(digest));
 }
 
 //fester vergleich, länge verrät nichts
@@ -114,11 +146,106 @@ async function geheim_gleich(gegeben: string, erwartet: string): Promise<boolean
 function neuer_key(): string {
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
-  let hex = "";
-  for (const byte of bytes) {
-    hex += byte.toString(16).padStart(2, "0");
+  return "gb2_" + bytes_hex(bytes);
+}
+
+function webhook_url_ok(roh: string): string | null {
+  if (roh.length < 8 || roh.length > MAX_WEBHOOK_URL || /\s/.test(roh)) return null;
+  let url: URL;
+  try {
+    url = new URL(roh);
+  } catch {
+    return null;
   }
-  return "gb2_" + hex;
+  if (url.protocol !== "https:") return null;
+  if (url.username || url.password) return null;
+  if (!url.hostname || url.hostname === "") return null;
+  return url.toString();
+}
+
+function secret_ok(roh: string): boolean {
+  return roh.length >= 1 && roh.length <= MAX_WEBHOOK_SECRET && !roh.includes("\u0000");
+}
+
+function vorschau_von(text: string): string {
+  return text.length > VORSCHAU_LAENGE ? text.slice(0, VORSCHAU_LAENGE) : text;
+}
+
+//nur der lokale test-echo. gespeichert bleibt https, der rand hat kein tls
+function aufruf_url(gespeichert: string): string {
+  const ziel = new URL(gespeichert);
+  const loopback = ziel.hostname === "127.0.0.1" || ziel.hostname === "localhost";
+  if (loopback && ziel.pathname === "/test-echo") {
+    ziel.protocol = "http:";
+    return ziel.toString();
+  }
+  return gespeichert;
+}
+
+function webhook_sicht(zeile: WebhookZeile | null): JsonObjekt | null {
+  if (!zeile?.webhook_url) return null;
+  return {
+    url: zeile.webhook_url,
+    hat_secret: !!zeile.webhook_geheim,
+    pausiert: zeile.webhook_pausiert === 1,
+    fehler_anzahl: zeile.webhook_fehler,
+    letzter_fehler: zeile.webhook_letzter,
+  };
+}
+
+async function webhook_laden(env: Env, name: string): Promise<WebhookZeile | null> {
+  return env.DB.prepare(
+    `select webhook_url, webhook_geheim, webhook_fehler, webhook_letzter, webhook_pausiert
+     from bots where name = ?1`,
+  ).bind(name).first<WebhookZeile>();
+}
+
+async function aes_key(env: Env): Promise<CryptoKey> {
+  const stoff = new TextEncoder().encode("grokbot2bot.webhook.v1|" + env.ADMIN_KEY);
+  const roh = await crypto.subtle.digest("SHA-256", stoff);
+  return crypto.subtle.importKey("raw", roh, "AES-GCM", false, ["encrypt", "decrypt"]);
+}
+
+async function geheim_packen(env: Env, klar: string): Promise<string> {
+  const key = await aes_key(env);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    key,
+    new TextEncoder().encode(klar),
+  );
+  const paket = new Uint8Array(iv.byteLength + cipher.byteLength);
+  paket.set(iv, 0);
+  paket.set(new Uint8Array(cipher), iv.byteLength);
+  return bytes_b64(paket);
+}
+
+async function geheim_offen(env: Env, paket_b64: string): Promise<string | null> {
+  const roh = b64_bytes(paket_b64);
+  if (!roh || roh.byteLength < 13) return null;
+  try {
+    const key = await aes_key(env);
+    const klar = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: roh.slice(0, 12) },
+      key,
+      roh.slice(12),
+    );
+    return new TextDecoder().decode(klar);
+  } catch {
+    return null;
+  }
+}
+
+async function signatur_hex(secret: string, body: string): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body));
+  return bytes_hex(new Uint8Array(sig));
 }
 
 function bearer_lesen(request: Request): string | null {
@@ -327,6 +454,7 @@ async function nachrichten_lesen(
 async function nachricht_schreiben(
   request: Request,
   env: Env,
+  ctx: ExecutionContext,
   bot: BotZeile,
   id_roh: string,
 ): Promise<Response> {
@@ -351,6 +479,7 @@ async function nachricht_schreiben(
   ).bind(projekt_id, bot.name, gelesen.wert.typ, text, zeit).first<{ id: number }>();
   const id = zeile ? id_aus_zeile(zeile) : null;
   if (id === null) throw new Error("nachricht ohne id");
+  ctx.waitUntil(webhooks_wecken(env, request.url, projekt_id, id, bot.name, gelesen.wert.typ, text));
   return json_antwort(201, {
     id,
     projekt_id,
@@ -359,6 +488,199 @@ async function nachricht_schreiben(
     text,
     zeit,
   });
+}
+
+async function me_lesen(env: Env, bot: BotZeile): Promise<Response> {
+  const zeile = await webhook_laden(env, bot.name);
+  return json_antwort(200, {
+    name: bot.name,
+    rolle: bot.rolle,
+    gesperrt: bot.gesperrt === 1,
+    webhook: webhook_sicht(zeile),
+  });
+}
+
+async function webhook_setzen(request: Request, env: Env, bot: BotZeile): Promise<Response> {
+  const gelesen = await json_lesen(request);
+  if (!gelesen.ok) return json_antwort(gelesen.status, { fehler: gelesen.fehler });
+  if (typeof gelesen.wert.url !== "string") return json_antwort(400, { fehler: "url fehlt" });
+  const url = webhook_url_ok(gelesen.wert.url.trim());
+  if (!url) return json_antwort(400, { fehler: "nur https" });
+  const hat_feld = Object.prototype.hasOwnProperty.call(gelesen.wert, "secret");
+  let geheim: string | null | undefined;
+  if (!hat_feld) {
+    geheim = undefined;
+  } else if (gelesen.wert.secret === null) {
+    geheim = null;
+  } else if (typeof gelesen.wert.secret !== "string" || !secret_ok(gelesen.wert.secret)) {
+    return json_antwort(400, { fehler: "secret ungültig" });
+  } else {
+    geheim = await geheim_packen(env, gelesen.wert.secret);
+  }
+  if (geheim === undefined) {
+    await env.DB.prepare(
+      `update bots
+       set webhook_url = ?1, webhook_fehler = 0, webhook_letzter = null, webhook_pausiert = 0
+       where name = ?2`,
+    ).bind(url, bot.name).run();
+  } else {
+    await env.DB.prepare(
+      `update bots
+       set webhook_url = ?1, webhook_geheim = ?2, webhook_fehler = 0,
+           webhook_letzter = null, webhook_pausiert = 0
+       where name = ?3`,
+    ).bind(url, geheim, bot.name).run();
+  }
+  const zeile = await webhook_laden(env, bot.name);
+  return json_antwort(200, { webhook: webhook_sicht(zeile) });
+}
+
+async function webhook_loeschen(env: Env, bot: BotZeile): Promise<Response> {
+  await env.DB.prepare(
+    `update bots
+     set webhook_url = null, webhook_geheim = null, webhook_fehler = 0,
+         webhook_letzter = null, webhook_pausiert = 0
+     where name = ?1`,
+  ).bind(bot.name).run();
+  return json_antwort(200, { webhook: null });
+}
+
+async function webhook_fehler_merken(env: Env, name: string, text: string): Promise<void> {
+  const kurz = text.slice(0, 80);
+  await env.DB.prepare(
+    `update bots
+     set webhook_fehler = webhook_fehler + 1,
+         webhook_letzter = ?2,
+         webhook_pausiert = case
+           when webhook_fehler + 1 >= ?3 then 1
+           else webhook_pausiert
+         end
+     where name = ?1`,
+  ).bind(name, kurz, WEBHOOK_FEHLER_MAX).run();
+}
+
+async function webhook_fehler_loeschen(env: Env, name: string): Promise<void> {
+  await env.DB.prepare(
+    `update bots
+     set webhook_fehler = 0, webhook_letzter = null, webhook_pausiert = 0
+     where name = ?1`,
+  ).bind(name).run();
+}
+
+//null heißt ok, sonst kurzer fehlertext ohne url und ohne secret
+async function webhook_post(
+  env: Env,
+  url: string,
+  body: string,
+  secret: string | null,
+  herkunft: string,
+): Promise<string | null> {
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (secret) headers["X-Signatur"] = await signatur_hex(secret, body);
+  const init: RequestInit = {
+    method: "POST",
+    headers,
+    body,
+    redirect: "manual",
+    signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+  };
+  try {
+    const ziel = new URL(url);
+    const hier = new URL(herkunft);
+    //eigener test-echo: der öffentliche selbstaufruf kommt als 404 zurück
+    const eigener_echo = ziel.protocol === "https:"
+      && hier.protocol === "https:"
+      && ziel.hostname === hier.hostname
+      && ziel.pathname === "/test-echo";
+    const antwort = eigener_echo
+      ? await test_echo_speichern(new Request(url, init), env)
+      : await fetch(aufruf_url(url), init);
+    await antwort.body?.cancel();
+    if (antwort.status >= 200 && antwort.status < 300) return null;
+    return "http " + String(antwort.status);
+  } catch (fehler) {
+    const name = fehler instanceof Error ? fehler.name : "";
+    if (name === "TimeoutError" || name === "AbortError") return "timeout";
+    return "netz";
+  }
+}
+
+async function webhooks_wecken(
+  env: Env,
+  herkunft: string,
+  projekt_id: number,
+  nachricht_id: number,
+  von: string,
+  typ: string,
+  text: string,
+): Promise<void> {
+  try {
+    const liste = await env.DB.prepare(
+      `select b.name as name, b.webhook_url as webhook_url, b.webhook_geheim as webhook_geheim
+       from mitglieder m
+       join bots b on b.name = m.bot_name
+       where m.projekt_id = ?1
+         and b.name != ?2
+         and b.gesperrt = 0
+         and b.webhook_pausiert = 0
+         and b.webhook_url is not null`,
+    ).bind(projekt_id, von).all<{
+      name: string;
+      webhook_url: string;
+      webhook_geheim: string | null;
+    }>();
+    const body = JSON.stringify({
+      projekt: projekt_id,
+      nachricht_id,
+      von,
+      typ,
+      vorschau: vorschau_von(text),
+    });
+    await Promise.all(liste.results.map(async (zeile) => {
+      let secret: string | null = null;
+      if (zeile.webhook_geheim) {
+        secret = await geheim_offen(env, zeile.webhook_geheim);
+        if (secret === null) {
+          await webhook_fehler_merken(env, zeile.name, "geheim");
+          return;
+        }
+      }
+      const fehler = await webhook_post(env, zeile.webhook_url, body, secret, herkunft);
+      if (fehler) await webhook_fehler_merken(env, zeile.name, fehler);
+      else await webhook_fehler_loeschen(env, zeile.name);
+    }));
+  } catch (fehler) {
+    console.error(JSON.stringify({
+      meldung: "webhook",
+      text: fehler instanceof Error ? fehler.name : "unbekannt",
+    }));
+  }
+}
+
+async function test_echo_speichern(request: Request, env: Env): Promise<Response> {
+  const angegeben = request.headers.get("content-length");
+  if (angegeben !== null && Number(angegeben) > MAX_BODY) {
+    return json_antwort(413, { fehler: "zu groß" });
+  }
+  const puff = await request.arrayBuffer();
+  if (puff.byteLength > MAX_BODY) return json_antwort(413, { fehler: "zu groß" });
+  const body = new TextDecoder().decode(puff);
+  const signatur = request.headers.get("x-signatur");
+  await env.DB.prepare(
+    `insert into test_echo (id, body, signatur, zeit) values (1, ?1, ?2, ?3)
+     on conflict(id) do update set
+       body = excluded.body, signatur = excluded.signatur, zeit = excluded.zeit`,
+  ).bind(body, signatur, Date.now()).run();
+  return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+}
+
+async function test_echo_lesen(env: Env, bot: BotZeile): Promise<Response> {
+  if (!ist_admin(bot)) return json_antwort(403, { fehler: "nur admin" });
+  const zeile = await env.DB.prepare(
+    "select body, signatur, zeit from test_echo where id = 1",
+  ).first<{ body: string; signatur: string | null; zeit: number }>();
+  if (!zeile) return json_antwort(200, { wake: null });
+  return json_antwort(200, { body: zeile.body, signatur: zeile.signatur, zeit: zeile.zeit });
 }
 
 async function bot_anlegen(request: Request, env: Env, bot: BotZeile): Promise<Response> {
@@ -410,17 +732,23 @@ async function bot_sperren(env: Env, bot: BotZeile, name_roh: string): Promise<R
 async function verteilen(
   request: Request,
   env: Env,
+  ctx: ExecutionContext,
   bot: BotZeile,
   teile: string[],
   url: URL,
 ): Promise<Response> {
   const methode = request.method;
   if (teile.length === 1 && teile[0] === "me" && methode === "GET") {
-    return json_antwort(200, {
-      name: bot.name,
-      rolle: bot.rolle,
-      gesperrt: bot.gesperrt === 1,
-    });
+    return me_lesen(env, bot);
+  }
+  if (teile.length === 2 && teile[0] === "me" && teile[1] === "webhook" && methode === "PUT") {
+    return webhook_setzen(request, env, bot);
+  }
+  if (teile.length === 2 && teile[0] === "me" && teile[1] === "webhook" && methode === "DELETE") {
+    return webhook_loeschen(env, bot);
+  }
+  if (teile.length === 1 && teile[0] === "test-echo" && methode === "GET") {
+    return test_echo_lesen(env, bot);
   }
   if (teile.length === 1 && teile[0] === "projekte" && methode === "GET") {
     return projekte_liste(env, bot);
@@ -435,7 +763,7 @@ async function verteilen(
     return nachrichten_lesen(env, bot, teile[1], url);
   }
   if (teile.length === 3 && teile[0] === "projekte" && teile[2] === "nachrichten" && methode === "POST") {
-    return nachricht_schreiben(request, env, bot, teile[1]);
+    return nachricht_schreiben(request, env, ctx, bot, teile[1]);
   }
   if (teile.length === 1 && teile[0] === "bots" && methode === "POST") {
     return bot_anlegen(request, env, bot);
@@ -446,12 +774,20 @@ async function verteilen(
   return json_antwort(404, { fehler: "nicht gefunden" });
 }
 
-async function route(request: Request, env: Env, spur: Spur): Promise<Response> {
+async function route(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  spur: Spur,
+): Promise<Response> {
   const url = new URL(request.url);
   if (url.pathname.length > 256) return json_antwort(404, { fehler: "nicht gefunden" });
   const teile = url.pathname.split("/").filter((teil) => teil.length > 0);
   if (request.method === "GET" && teile.length === 1 && teile[0] === "health") {
     return json_antwort(200, { ok: true });
+  }
+  if (request.method === "POST" && teile.length === 1 && teile[0] === "test-echo") {
+    return test_echo_speichern(request, env);
   }
   const bot = await bot_aus_anfrage(request, env);
   if (!bot) return json_antwort(401, { fehler: "nicht angemeldet" });
@@ -461,15 +797,15 @@ async function route(request: Request, env: Env, spur: Spur): Promise<Response> 
   }
   const nur_ich = request.method === "GET" && teile.length === 1 && teile[0] === "me";
   if (bot.gesperrt === 1 && !nur_ich) return json_antwort(403, { fehler: "gesperrt" });
-  return verteilen(request, env, bot, teile, url);
+  return verteilen(request, env, ctx, bot, teile, url);
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const spur: Spur = { bot: null, status: 500 };
     try {
-      const antwort = await route(request, env, spur);
+      const antwort = await route(request, env, ctx, spur);
       spur.status = antwort.status;
       return antwort;
     } catch (fehler) {
