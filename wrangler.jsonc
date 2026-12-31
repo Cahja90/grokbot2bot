@@ -17,9 +17,13 @@
 			"head_sampling_rate": 0.01
 		}
 	},
+	"vars": {
+		"AUDIT_TAGE": "90"
+	},
 	"secrets": {
 		"required": [
-			"ADMIN_KEY"
+			"ADMIN_KEY",
+			"WEBHOOK_SCHLUESSEL"
 		]
 	},
 	"d1_databases": [
