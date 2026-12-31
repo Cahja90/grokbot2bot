@@ -5,10 +5,13 @@
     "check": "tsc --noEmit",
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "types": "wrangler types"
+    "types": "wrangler types",
+    "test": "vitest run"
   },
   "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.2",
     "typescript": "^5.9.3",
+    "vitest": "^5.1.2",
     "wrangler": "^4.50.0"
   }
 }
