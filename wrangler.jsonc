@@ -19,7 +19,22 @@
 	},
 	"secrets": {
 		"required": [
-			"ADMIN_KEY"
+			"ADMIN_KEY",
+			"SPEICHER_KEY"
+		]
+	},
+	"vars": {
+		"AUDIT_TAGE": "90",
+		"KOPPEL_TTL_MS": "900000",
+		"DATEI_MAX": "1048576",
+		"PROJEKT_SPEICHER_MAX": "10485760",
+		"KV_MAX": "8192",
+		"KV_ANZAHL_MAX": "200",
+		"DATEI_ANZAHL_MAX": "100"
+	},
+	"triggers": {
+		"crons": [
+			"0 3 * * *"
 		]
 	},
 	"d1_databases": [
@@ -28,6 +43,28 @@
 			"database_name": "grokbot2bot",
 			"database_id": "5d09df86-b1b2-47aa-8411-f05f6797f51e",
 			"migrations_dir": "migrations"
+		}
+	],
+	"r2_buckets": [
+		{
+			"binding": "SPEICHER",
+			"bucket_name": "grokbot2bot-speicher"
+		}
+	],
+	"durable_objects": {
+		"bindings": [
+			{
+				"name": "RAUM",
+				"class_name": "ProjektRaum"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"tag": "v1",
+			"new_sqlite_classes": [
+				"ProjektRaum"
+			]
 		}
 	]
 }
